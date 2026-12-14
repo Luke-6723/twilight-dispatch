@@ -1,285 +1,407 @@
-# THIS IS A FORK, WE ARE USING THIS TO IMPLEMENT FEATURES WE NEED BUT DO NOT INTEND ON MAKING A FEATURE REQUEST FOR. IF YOU HAVE A FEATURE REQUEST PLEASE GO TO THE ORIGINAL REPOSITORY.
+# twilight-dispatch
 
-## https://github.com/chamburr/twilight-dispatch
+A standalone Discord gateway service, written in Rust with
+[twilight](https://github.com/twilight-rs/twilight). It holds your bot's gateway
+connection so that the rest of the bot does not have to:
 
-## twilight-dispatch
+- every gateway event is published to an AMQP broker (LavinMQ or RabbitMQ)
+- guilds, channels, roles, members and more are cached in Redis
+- your services send gateway commands and channel messages back through a queue
 
-Connects to the Discord gateway (with the
-[twilight](https://github.com/twilight-rs/twilight) library), keeps a state
-cache in Redis and publishes every dispatch event to the `gateway` topic
-exchange of an AMQP broker (LavinMQ / RabbitMQ) as `{"op", "t", "d", "old"?}`,
-with the event name as the routing key. Gateway commands published to the
-`gateway.send` queue (`{"op": 0, "shard": N, "data": {...}}` to send,
-`{"op": 1, "shard": N}` to reconnect a shard) are sent to the matching shard.
-Only the gateway opcodes 3, 4, 8, 31 and 43 may be sent, and `data` (as
-compact JSON) may be at most 4096 bytes; other commands, and commands for a
-shard the bot does not have, are dropped and counted in
-`gateway_commands{result="invalid"}`. `{"op": 2, "data": {"channel_id": ...,
-"content": ..., "embeds": [...], "components": [...]}}` on `gateway.send`
-posts a message to a channel through Discord's REST API (see Operations).
+Your bot's own code can then restart, scale out or be written in any language
+without dropping the connection to Discord.
 
-Configuration is read from environment variables (or `.env`); see
-[`.env.example`](.env.example).
-
-### Operations
-
-- `GET /metrics` (Prometheus) and `GET /healthcheck` on `PROMETHEUS_HOST:PROMETHEUS_PORT`.
-  `/healthcheck` returns 503 only when restarting helps: a connected shard
-  that received nothing for longer than `SHARD_SILENCE_SECS`, or a shard whose
-  closed connection has not finished closing after 2 minutes (twilight would
-  wait for it forever). Broker outages and shards closed by Discord with
-  a non-reconnectable code are reported as `warnings` with status 200, because
-  a restart would re-identify every shard and burn the daily identify limit.
-  The image's `HEALTHCHECK` runs `twilight-dispatch healthcheck`.
-- The binary takes no argument (run the service) or `healthcheck`; any other
-  argument exits with status 2 without starting anything. A `.env` that
-  cannot be parsed is reported as `Failed to load .env: ...` (dotenvy applies
-  only the lines before the bad one).
-- Every log line of a shard, twilight's own included, is prefixed with
-  `shard{id=N}:`. Logs have ANSI colours only when stdout is a terminal and
-  `NO_COLOR` is not set.
-- On SIGTERM shards are closed resumably, queued events are flushed and the
-  sessions are saved, so the next start resumes them. Set
-  `stop_grace_period: 30s` in Swarm / Compose (Docker's default is 10s).
-- Redis and the broker are reconnected automatically; while Redis is down
-  events are still published (without cache updates or `old`).
-- By default an event counts as published once it is written to the broker
-  connection, so a broker crash or a connection drop right after the write
-  can lose it. With `AMQP_CONFIRMS=true` it counts as published only once the
-  broker confirmed it (publisher confirms); only then may the saved resume
-  point pass it. An event the broker nacked, did not confirm within 5 s, or
-  whose connection dropped first is retried and, failing that, dropped. The
-  saved resume point stays before it for 15 minutes (`seq::FAILED_RETENTION`),
-  so a restart within that time that resumes the saved sessions (`RESUME` on,
-  `SHARDS_*` set, `SHARDS_TOTAL` unchanged) makes Discord replay it. A
-  reconnect of the running process resumes from the shard's own sequence and
-  does not replay it. Delivery is at-least-once: when the connection drops
-  after the broker stored an event but before its confirm arrived, the event
-  is published again (as after a restart), so consumers should dedupe by the
-  `message_id` property (`shard:session:seq`). Each worker waits for its
-  confirm before the next event, and LavinMQ confirms only after syncing its
-  data directory, so the broker's disk bounds the rate per worker.
-- With confirms, `WORKERS` is the setting for the publish rate: with one
-  event in flight per worker, the confirmed rate of a process grows with the
-  number of workers.
-  Measured on a dev machine (LavinMQ 2.10 with its default disk sync, 1 KiB
-  events): about 200 events/s from one worker, 2.5k/s from 32 and 10k/s from
-  128 (about 60k/s from 32 before confirms). Raise it (up to 1024) when shards
-  log `Event queue is full; holding events until it drains`. Each worker
-  buffers up to 1024 events, so memory for queued events grows with `WORKERS`
-  (about a million payloads at 1024). It does not help one busy guild: a
-  guild's events always use the same worker, to stay in order, so a guild is
-  capped at one worker's rate (presence updates of a large guild, which the
-  `INTENTS` of `.env.example` include, can exceed it), and while its worker's
-  queue is full the whole shard pauses. Only faster confirms (the broker's
-  disk) lift that cap. The numbers depend on the disk: compare the production
-  peak of `gateway_events` with a measurement on the production broker.
-- Events of one guild are cached and published in order; a consumer that reads
-  the cache after receiving an event sees that event applied if its cache
-  update succeeded (an update that failed or was skipped while Redis is down
-  is not applied, and one that timed out may still be applied after the event
-  was published).
-- Active threads are cached under `thread:<guild>:<thread>` (indexed in
-  `thread_keys`, `thread_keys:<guild>` and `guild_keys:<guild>`), the live
-  copy that thread events keep current; `channel:` keys never hold threads.
-  The guild blob's `threads` is the list from the guild's last GUILD_CREATE,
-  kept for compatibility as in earlier versions: thread events do not update it.
-- After every new session (a fresh identify, not a resume) Discord sends each
-  guild's GUILD_CREATE again, and it lists only some members of a large guild:
-  none that are offline above `LARGE_THRESHOLD` members, and only the bot and
-  the members in voice channels over 75k members. This re-sync replaces what is
-  cached for the guild (channels, threads, roles, emojis, presences, voice
-  states) but, with `STATE_MEMBER`, keeps the cached members, still indexed in
-  `guild_keys:<guild>` and `member_keys`. With `STATE_MEMBER_TTL=0` the members
-  it does not list get a deadline 24 hours later in `expiry_zset`
-  (`cache::MEMBER_RESYNC_GRACE_MS`), and a member that already has one keeps
-  it, so another re-sync does not postpone it. Anything that writes a member
-  again drops its deadline: a GUILD_MEMBERS_CHUNK (with member requests on,
-  the shards request every guild's members after its GUILD_CREATE),
-  GUILD_MEMBER_ADD or GUILD_MEMBER_UPDATE. So members still in the guild stay
-  cached, and members who left while the bot was disconnected (whose
-  GUILD_MEMBER_REMOVE was missed) are removed when the grace ends. A
-  GUILD_CREATE that lists every member (as many as its
-  `member_count`, as for guilds below `LARGE_THRESHOLD`) removes the members it
-  does not list at once. With a member TTL the kept members keep the deadline
-  they had, and one without a deadline (cached while the TTL was 0) gets the
-  TTL.
-  Leaving a guild (GUILD_DELETE without `unavailable`) and READY no longer
-  listing it still remove all of its members at once.
-- Member requests are on by default when `INTENTS` has the `GUILD_MEMBERS`
-  intent (2). Without it they are off and a warning at startup says why;
-  `REQUEST_MEMBERS=true` without it is a configuration error, and
-  `REQUEST_MEMBERS=false` turns them off. With them on every shard requests
-  the whole member list of every one of its guilds itself (gateway opcode 8,
-  with `query` "", `limit` 0, no presences and a nonce `<shard>.<number>`),
-  whatever the guild's size or `LARGE_THRESHOLD`, one guild at a time: the
-  next request goes out only once the last chunk of the one in flight
-  arrived, Discord answered it with RATE_LIMITED, or no chunk came for 30 s.
-  Every start of the process requests every guild of every shard once,
-  whether the shard resumes its saved session or starts a new one: the shard
-  queues the guilds the cache has for it (with `STATE_ENABLED`; read before
-  it connects, up to 3 times 1 s apart; a resumed session brings no READY or
-  GUILD_CREATE, and without the cache, or when every read failed, such a
-  shard requests a guild only at its next GUILD_CREATE); after a new session
-  READY drops the cached guilds it does not list and holds the others back
-  until their GUILD_CREATE. Every available GUILD_CREATE requests its guild
-  (a new session's, a join's, the end of an outage's; READY alone requests
-  nothing), and every guild of the shard is requested again once per
-  `MEMBER_REFRESH_HOURS` (24 by default, 0 turns it off), each at its own
-  offset in that period (from the guild id, in Unix time), so the refreshes
-  are spread evenly and keep their times across restarts. A guild that is
-  queued, held back or in flight is not queued again, so a guild queued at
-  the start whose GUILD_CREATE comes while it waits is requested once; a
-  GUILD_CREATE that finds its guild in flight gives that request fresh
-  attempts instead, as it may have gone out while the guild could not
-  answer. Discord allows one request for a guild's whole member list per
-  30 s: a guild is not requested again within 30 s of its last completed
-  request, and one that is rate limited anyway is requested again after
-  `retry_after` plus 1 s. A request without a chunk for 30 s is retried once
-  at the back of the queue, then given up until something requests the guild
-  again (its next GUILD_CREATE or refresh). So a cached guild that Discord
-  does not answer at the start (one in an outage the shard was not told
-  about) holds the shard's requests up for 60 s in all, and N of them for N
-  minutes. A guild that cannot answer (listed by READY and still without its
-  GUILD_CREATE, or in an outage) is not requested: its refresh is skipped
-  and a request waiting for it is dropped, and the GUILD_CREATE that brings
-  it back requests it. Requests go out only while the shard is connected,
-  holds no events back (a full worker queue) and has one of its 120 commands
-  per 60 s to spare, so that twilight sends a request at once and its 30 s
-  count from then. The queue survives reconnects (a request whose chunks stop
-  with a resumed connection times out and is retried, and a new session's
-  READY forgets the request in flight, which the session before it can no
-  longer answer) and is dropped on shutdown.
-  A shard follows READY, GUILD_CREATE and GUILD_DELETE for its guilds. The
-  chunks are cached and published, and RATE_LIMITED is published, as before,
-  including those answering another client's requests (another nonce), which
-  the shard does not count as its own. `gateway_member_requests{result}`
-  counts requests `sent`, `done`, `rate_limited`, `timeout` and `dropped`.
-  Turn off any other client's requests for the bot when these are on, or
-  Discord rate limits the two against each other.
-- With several processes (different `SHARDS_START`/`SHARDS_END`), every
-  process consumes `gateway.send`, runs commands for its own shards and
-  forwards the others to the `gateway.send.shards` direct exchange (routing key:
-  shard id), where each process binds an exclusive queue for the shards it
-  runs. Commands for shards no running process has are dropped by the broker.
-  Commands for one shard are not guaranteed to run in the order they were
-  published: one that the shard's own process consumes runs at once, while an
-  earlier one that another process consumed is still being forwarded.
-- A delivery on `gateway.send` with `"op": 2` posts a message to a channel
-  through Discord's REST API, with the bot's token (create message,
-  `POST /channels/{id}/messages`; no other request can be made this way):
-  `{"op": 2, "data": {"channel_id": "123456789012345678", "content": "text",
-  "embeds": [{"title": "..."}], "components": [{"type": 1, "components":
-  [{"type": 2, "style": 5, "label": "...", "url": "https://..."}]}]}}`. It
-  is for no shard: the process that consumes it posts it, and a `shard` it
-  has is ignored. `channel_id` is a snowflake (a string or a number).
-  `content`, `embeds` (Discord embed objects; `type`, `provider` and `video`
-  are ignored, and `timestamp` may be any RFC 3339 time) and `components`
-  (rows of link buttons) may be missing or `null`, but a message needs
-  embeds or content that is not blank. Any other field in `data` (`tts`,
-  `flags`, ...) makes the delivery invalid. The content may be at most 2000
-  characters, and there may be at most 10 embeds within Discord's limits
-  (title 256 characters, description 4096, 25 fields, field name 256 and
-  value 1024, footer 2048, author name 256, 6000 in all the embeds of the
-  message, color at most `0xFFFFFF`), as twilight-http checks them. Buttons
-  may only be link buttons (`type` 2, `style` 5, a `label` and a `url`,
-  nothing else): a button of another style sends an interaction, which
-  nothing here answers. There may be at most 5 rows (`type` 1) of 1 to 5
-  buttons, each label 1 to 80 characters and each URL `http`, `https` or
-  `discord` and at most 512 characters. Mentions
-  are always suppressed (`"allowed_mentions": {"parse": []}`), so a message
-  never pings `@everyone`, a role or a user. Invalid messages are dropped
-  like invalid commands (a warning at most every 5 s,
-  `gateway_commands{result="invalid"}`). A valid one is acknowledged, then
-  posted by a task of its own (at most 8 post at once, and twilight-http
-  waits for Discord's rate limits; a delivery whose acknowledgement fails is
-  not posted, and comes back), and counted in
-  `gateway_commands{shard="",result="posted"}` or `{result="failed"}`. A
-  failure (Missing Access, Unknown Channel, a 5xx, a timeout) is logged at
-  most every 5 s and never retried, so a message is never posted twice but
-  can be lost, also when the process stops while it posts. Every request
-  Discord refuses with 401, 403 or 429 counts towards its limit of 10,000
-  invalid requests per 10 minutes, beyond which it bans the IP for a while,
-  so post only to channels the bot can send messages in.
-- Every second each process writes the status of its shards into
-  `gateway_statuses` (a JSON array of `{"shard", "status", "latency",
-  "last_ack"}`) and keeps the entries of the shards it does not run, so the
-  key holds the shards of every process. An entry of a shard that no running
-  process has (for example after its process stopped) keeps its last status
-  until a process running that shard writes it again. A process that starts
-  with a different shard total clears the list.
-- Identifies take turns across processes through Redis, so every process of
-  the bot must use the same Redis database. Discord allows one identify per
-  5 s in each bucket `shard % max_concurrency` (Discord's `max_concurrency`,
-  also when `SHARDS_CONCURRENCY` is lower), whichever process sends it. Before
-  a shard identifies, its process takes the bucket's key
-  `gateway_identify:<bucket>` (`SET NX PX 5500`: the 5 s plus a 500 ms margin;
-  the value names the process) or waits until the holder's key expires. The
-  key is never deleted, so a process that crashed holding it delays the
-  bucket by no more than its own identify would have. A process also keeps
-  its own identifies of a bucket 5.5 s apart and in order, counted from when
-  they happen, whatever Redis does. If Redis answers with an error or not
-  within 2 s, the shard identifies with that spacing only (logged once until
-  Redis answers again). Each process still keeps the daily session start
-  limit for its own shards.
-- With `TOPGG_TOKEN` (a top.gg project token) the process that runs shard 0
-  posts the bot's stats to top.gg (`PATCH
-  https://top.gg/api/v1/projects/@me/metrics`, `Authorization: Bearer
-  <token>`) every `TOPGG_INTERVAL_SECS` (900 by default, at least 60), the
-  first time one interval after the start: `{"server_count", "shard_count"}`,
-  the number of guilds in the state cache (`SCARD guild_keys`, shared by
-  every process, guilds in an outage included) and the shard total. It needs
-  `STATE_ENABLED` (a configuration error without it). An empty cache is not
-  posted, as 0 would replace the real count. A failed post (no answer within
-  30 s, or a status other than 2xx) is logged and not retried; a 429 holds
-  the next post back for its `Retry-After` header or `retry-after` body field
-  in seconds (an hour when it has neither, at most 6 hours), if that is
-  longer than the interval.
-
-### Tests
-
-```bash
-scripts/test.sh
+```text
+                 events                     exchange "gateway"
+  Discord  ---------------->  twilight-  ---------------------->  your
+  gateway  <----------------  dispatch   <----------------------  services
+                commands          |          queue "gateway.send"     |
+                                  |                                   |
+                                  +------->  Redis state cache  <-----+
+                                    writes                       reads
 ```
 
-Starts Redis and LavinMQ in Docker and runs `cargo fmt --check`, clippy,
-rustdoc (warnings are errors) and all unit and integration tests. Plain
-`cargo test` runs the unit tests and skips the integration tests unless
-`TEST_REDIS_URL` / `TEST_AMQP_URL` are set (`REQUIRE_SERVICES=1` turns a
-missing service into a failure). The broker outage tests also need
-`TEST_AMQP_HTTP`, the address of LavinMQ's management API (e.g.
-`127.0.0.1:15672`).
+> **This is a fork.** It comes from
+> [top-stats/twilight-dispatch](https://github.com/top-stats/twilight-dispatch),
+> itself a fork of the original
+> [chamburr/twilight-dispatch](https://github.com/chamburr/twilight-dispatch),
+> and only carries features we need ourselves. Please send feature requests to
+> the original repository.
 
-`tests/repo_files.rs` reads the repository's own files and fails on a change
-no build step catches: a vendored twilight crate that is no longer the one
-built (an unused `[patch.crates-io]` entry only warns), a patch hunk without
-its marker or a `PATCHES.md` naming something that does not exist, a second
-rustls in `Cargo.lock`, and in CI an action not pinned to a commit, a
-checkout that keeps the token or a job without a timeout.
+**Contents:** [Quick start](#quick-start) · [Configuration](#configuration) ·
+[Receiving events](#receiving-events) · [Sending commands](#sending-commands) ·
+[Reading the cache](#reading-the-cache) · [Monitoring](#monitoring) ·
+[Operations](#operations) · [Troubleshooting](#troubleshooting) ·
+[Development](#development)
 
-CI (`.github/workflows/docker.yml`) runs the same checks on every push and
-pull request on GitHub-hosted runners, as separate jobs (format; clippy and
-rustdoc; tests), with Redis and LavinMQ as service containers. A coverage job
-runs the tests under `cargo llvm-cov`, adds the per-file line coverage of
-`src/` to the run's summary, lists the lines no test runs in its log,
-uploads `lcov.info` as an artifact and fails when the line coverage of `src/`
-drops below 97%. The image is only built and published
-(self-hosted runner) for pushes to `main` and tags, after the format, clippy
-and test jobs passed. Once a push to `main` has published its image, the
-deploy job POSTs the Portainer service webhook in the `DEPLOY_WEBHOOK_URL`
-secret, which redeploys the swarm service onto `:latest`; tags do not deploy.
-Actions are pinned to commits and kept current by
-Dependabot (`.github/dependabot.yml`), which also proposes crate updates
-except for the twilight crates.
+## Quick start
 
-### Vendored crates
+You need Docker and a bot token from the
+[Discord Developer Portal](https://discord.com/developers/applications).
 
-Both are used through `[patch.crates-io]` in `Cargo.toml`; to upgrade twilight,
-re-apply the patches each `PATCHES.md` lists.
+1. Create your configuration and set `BOT_TOKEN` in it:
 
-- `vendor/twilight-model` is twilight-model 0.17.1 with a few patches (see
-  [`vendor/twilight-model/PATCHES.md`](vendor/twilight-model/PATCHES.md)).
-- `vendor/twilight-gateway` is twilight-gateway 0.17.1 with one patch: a
-  4007/4009 close drops the session, so the shard identifies anew instead of
-  resuming the dead session forever (see
-  [`vendor/twilight-gateway/PATCHES.md`](vendor/twilight-gateway/PATCHES.md)).
+   ```bash
+   cp .env.example .env
+   ```
+
+   The example's `INTENTS=32767` includes the privileged **Presence** and
+   **Server Members** intents. Enable both for your bot in the Developer Portal
+   (Bot, Privileged Gateway Intents), or Discord closes the connection with code
+   4014.
+
+2. Save this as `docker-compose.yml`:
+
+   ```yaml
+   services:
+     redis:
+       image: redis:7.4-alpine
+
+     lavinmq:
+       image: cloudamqp/lavinmq:2.10.1
+       ports:
+         - "127.0.0.1:5672:5672"
+         - "127.0.0.1:15672:15672" # management UI, guest / guest
+
+     dispatch:
+       build: .
+       env_file: .env
+       environment:
+         REDIS_HOST: redis
+         RABBIT_HOST: lavinmq
+       ports:
+         - "127.0.0.1:8005:8005"
+       depends_on: [redis, lavinmq]
+       # The first connection to the broker is not retried, so let Docker
+       # start the service again if the broker was not ready yet.
+       restart: unless-stopped
+       stop_grace_period: 30s
+   ```
+
+3. Start it, and check that it is healthy:
+
+   ```bash
+   docker compose up --build -d
+   docker compose logs -f dispatch
+   curl http://127.0.0.1:8005/healthcheck   # {"status":"OK"}
+   ```
+
+Events now arrive in the `gateway.recv` queue. To run the service without
+Docker, start Redis and a broker, then use `cargo run --release`. It reads `.env`
+from the working directory. The toolchain is pinned in `rust-toolchain.toml`, and
+a C compiler is needed for two dependencies (`ring` and `zstd`).
+
+## Configuration
+
+Settings are environment variables, or lines in a `.env` file.
+[`.env.example`](.env.example) documents every one of them; these are the ones
+you are most likely to change. An empty value counts as unset.
+
+The **Default** column is what applies when a variable is unset. `.env.example`
+sets some of them to something else: most `STATE_*` caches are off by default and
+on in the example.
+
+**Required**
+
+| Variable | Meaning |
+| --- | --- |
+| `BOT_TOKEN` | Discord bot token |
+| `INTENTS` | Gateway intents as a number. Message text also needs `MESSAGE_CONTENT` (32768), which the example does not include |
+| `RABBIT_HOST` or `AMQP_URL` | The broker. With `RABBIT_HOST`, also `RABBIT_PORT`, `RABBIT_USERNAME`, `RABBIT_PASSWORD` and `RABBIT_VHOST` |
+| `REDIS_HOST` or `REDIS_URL` | Redis. With `REDIS_HOST`, also `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD` and `REDIS_DB` |
+
+**Shards and sessions**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SHARDS_TOTAL` | Discord's recommendation | Shard count of the whole bot |
+| `SHARDS_START`, `SHARDS_END` | all shards | Shards this process runs. `SHARDS_END` is inclusive: `0` and `1` of `2` runs both |
+| `RESUME` | `true` | Resume sessions after a restart. Only works when `SHARDS_TOTAL` is set and unchanged |
+
+**Events**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DEFAULT_QUEUE` | `true` | Declare the `gateway.recv` queue, bound to every event |
+| `AMQP_CONFIRMS` | `false` | Wait for the broker to confirm every event. Safer but slower, see [Operations](#operations) |
+| `WORKERS` | `32` | Workers that cache and publish events in parallel (1 to 1024) |
+
+**State cache**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `STATE_ENABLED` | `true` | Keep the cache at all |
+| `STATE_MEMBER`, `STATE_MESSAGE`, `STATE_PRESENCE`, `STATE_EMOJI`, `STATE_VOICE` | `false` | Cache this kind of object. Guilds, channels, threads and roles are always cached |
+| `STATE_MEMBER_TTL`, `STATE_MESSAGE_TTL` | `0` | Milliseconds until a cached member or message expires, `0` for never |
+| `STATE_OLD` | `false` | Add the previous cached value to events as `old` |
+| `REQUEST_MEMBERS` | on with the Server Members intent | Request the whole member list of every guild at each start |
+| `MEMBER_REFRESH_HOURS` | `24` | Request each guild's members again this often, `0` for never |
+
+**Monitoring and extras**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PROMETHEUS_HOST`, `PROMETHEUS_PORT` | `0.0.0.0`, `8005` | Address of `/metrics` and `/healthcheck` |
+| `RUST_LOG` | `info` | Log filter, for example `info,twilight_gateway=debug` |
+| `LOG_CHANNEL`, `LOG_GUILD_CHANNEL` | off | Discord channel ids that get shard status messages, and guild joins and leaves |
+| `DISCORD_API_PROXY`, `DISCORD_GATEWAY_URL` | Discord | Use a REST or gateway proxy |
+| `TOPGG_TOKEN` | off | Post server and shard counts to top.gg every `TOPGG_INTERVAL_SECS` (`900`) |
+
+## Receiving events
+
+Every dispatch event goes to the durable topic exchange `gateway`, with the event
+name as the routing key (`MESSAGE_CREATE`, `GUILD_MEMBER_ADD`, ...). The body is
+JSON:
+
+```json
+{
+  "op": 0,
+  "t": "MESSAGE_UPDATE",
+  "d": { "id": "2001", "channel_id": "1003", "content": "edited" },
+  "old": { "id": "2001", "channel_id": "1003", "content": "hello" }
+}
+```
+
+- `d` is exactly what Discord sent (shortened here).
+- `old` is only there with `STATE_OLD=true`, when the previous value was cached.
+- The `message_id` property is `shard:session:sequence`. An event can arrive
+  twice, for example after a restart, so use it to skip duplicates.
+
+A minimal consumer in Python, with [pika](https://pypi.org/project/pika/):
+
+```python
+import json
+import pika
+
+connection = pika.BlockingConnection(
+    pika.URLParameters("amqp://guest:guest@127.0.0.1:5672/%2f")
+)
+channel = connection.channel()
+
+for method, properties, body in channel.consume("gateway.recv"):
+    event = json.loads(body)
+    print(event["t"], properties.message_id)
+    channel.basic_ack(method.delivery_tag)
+```
+
+`gateway.recv` is the quickest way to start. For more than one service, declare a
+queue for each and bind it to the events it needs:
+
+- Bind event names one by one, or `#` for all of them. Patterns such as `GUILD_*`
+  do not work: AMQP wildcards only match whole words between dots.
+- Set `DEFAULT_QUEUE=false` and delete `gateway.recv` when nothing reads it. It has
+  no length limit, so it keeps growing.
+- Events of one guild are published in order. Several consumers on the same queue
+  share its events and lose that order.
+
+[`examples/discordpy`](examples/discordpy) is a larger example that puts
+discord.py on top of the queue and the cache.
+
+## Sending commands
+
+Publish JSON to the `gateway.send` queue (default exchange, routing key
+`gateway.send`). `op` says what to do:
+
+| `op` | Action | Fields |
+| --- | --- | --- |
+| `0` | Send a gateway command through a shard | `shard`, `data` |
+| `1` | Reconnect a shard, which resumes its session | `shard` |
+| `2` | Post a message to a channel | `data` |
+
+A guild's shard is `(guild_id >> 22) % SHARDS_TOTAL`.
+
+**Gateway command**, here a voice channel join:
+
+```json
+{
+  "op": 0,
+  "shard": 0,
+  "data": {
+    "op": 4,
+    "d": {
+      "guild_id": "123456789012345678",
+      "channel_id": "234567890123456789",
+      "self_mute": false,
+      "self_deaf": false
+    }
+  }
+}
+```
+
+`data` is the payload Discord gets, at most 4096 bytes. Its own `op` must be one
+of 3 (presence update), 4 (voice state), 8 (request guild members), 31 (request
+soundboard sounds) or 43 (request channel info).
+
+**Channel message**, posted once through Discord's REST API:
+
+```json
+{
+  "op": 2,
+  "data": {
+    "channel_id": "123456789012345678",
+    "content": "Hello!",
+    "embeds": [{ "title": "Title", "description": "Text" }],
+    "components": [
+      {
+        "type": 1,
+        "components": [
+          { "type": 2, "style": 5, "label": "Open", "url": "https://example.com" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+A message needs `content` or `embeds`. The only buttons allowed are link buttons,
+other fields are rejected, and mentions never ping anyone.
+
+There is no reply to a command. Invalid ones are dropped with a warning in the
+log, and a message that Discord refuses is not retried. Count both with the
+`gateway_commands` metric. All limits are listed under
+[Posting messages](docs/OPERATIONS.md#posting-messages-op-2).
+
+## Reading the cache
+
+With `STATE_ENABLED`, Redis holds these keys. Values are JSON strings. Only read
+them: the service owns them.
+
+| Key | Holds | Cached with |
+| --- | --- | --- |
+| `bot_user` | The bot's own user | always |
+| `guild:<guild>` | The guild. Its channels, roles, emojis, members, presences and voice states are empty lists here and have their own keys | always |
+| `channel:<channel>` | A guild or private channel | always |
+| `thread:<guild>:<thread>` | An active thread | always |
+| `role:<guild>:<role>` | A role | always |
+| `emoji:<guild>:<emoji>` | An emoji | `STATE_EMOJI` |
+| `member:<guild>:<user>` | A member | `STATE_MEMBER`, the bot's own always |
+| `presence:<guild>:<user>` | The presence of a member who is not offline | `STATE_PRESENCE` |
+| `voice:<guild>:<user>` | A voice state | `STATE_VOICE` |
+| `message:<channel>:<message>` | A message | `STATE_MESSAGE` |
+
+Sets list the keys, so you never need `KEYS` or `SCAN`:
+
+| Set | Lists |
+| --- | --- |
+| `<type>_keys`, such as `guild_keys` or `member_keys` | Every key of that type |
+| `guild_keys:<guild>` | Everything cached under a guild, except messages |
+| `thread_keys:<guild>` | The active threads of a guild |
+| `channel_keys:<channel>` | The cached messages of a channel or thread |
+
+For example, with `redis-cli`:
+
+```bash
+SCARD guild_keys                     # how many guilds the bot is in
+GET guild:123456789012345678         # one guild
+SMEMBERS guild_keys:123456789012345678
+```
+
+The cache is updated before an event is published, so a consumer that gets an
+event can already read its result, unless Redis was failing at that moment. Use `member_count` in the guild for its size:
+member keys can be incomplete, above all with a TTL.
+
+The service also writes `gateway_statuses` (status and latency of every shard),
+`gateway_shards` (the shard total) and `gateway_started` (the last start).
+
+## Monitoring
+
+**`GET /healthcheck`** returns 503 only when a restart would help, which is when a
+shard is stuck. A broker outage, or a shard that Discord closed for good, is
+reported under `warnings` with status 200. The Docker image runs this check as its
+`HEALTHCHECK`.
+
+**`GET /metrics`** is for Prometheus. The metrics worth an alert:
+
+| Metric | Look out for |
+| --- | --- |
+| `gateway_shard_fatal{shard}` | `1`: Discord closed the shard and it will not reconnect |
+| `gateway_shard_silence_seconds{shard}` | Rising: the shard receives nothing |
+| `amqp_connected` | `0`: no broker connection |
+| `amqp_publish_failures` | Rising: events are being lost |
+| `state_update_errors{reason}` | Rising: cache updates fail or are skipped, so the cache is out of date |
+
+Others cover events (`gateway_events`), shards (`gateway_shards`,
+`gateway_statuses`, `gateway_latencies`), commands (`gateway_commands{result}`),
+member requests (`gateway_member_requests{result}`) and the size of the cache
+(`state_guilds`, `state_members`, ...).
+
+## Operations
+
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) explains each of these in detail.
+
+- **Restarts.** On SIGTERM the service closes its shards so that they can be
+  resumed, publishes what is queued and saves the sessions. Set
+  `stop_grace_period: 30s`, as Docker only waits 10 s by default. The next start
+  resumes where it stopped if it comes within a few minutes and `SHARDS_TOTAL` is
+  set and unchanged.
+- **Outages.** Redis and the broker are reconnected automatically. While Redis is
+  down, events are still published, without cache updates. While the broker is
+  down, publishing waits up to 20 s, and events after that are dropped until it
+  is back.
+- **Delivery.** By default a broker crash can lose the events written to it last.
+  `AMQP_CONFIRMS=true` closes that gap, but each worker then waits for a disk sync
+  per event: about 200 events/s per worker on a dev machine.
+- **Throughput.** Raise `WORKERS` when the log says `Event queue is full`, above
+  all with confirms on. One guild always uses one worker, so this does not speed
+  up a single busy guild. Each worker can hold 1024 events in memory.
+- **Several processes.** Give each process its own `SHARDS_START` and
+  `SHARDS_END`, with the same `SHARDS_TOTAL`, Redis database and broker. Commands
+  reach the right process by themselves. Never run the same shard twice, not even
+  during a rolling update: nothing prevents it, and every event would be published
+  twice.
+
+## Troubleshooting
+
+| Symptom | Cause |
+| --- | --- |
+| Exits with `missing environment variable ...` or `invalid environment variable ...` | The message names the variable and what it accepts |
+| Exits at startup, though the settings are right | Redis, the broker and Discord must all be reachable at startup. Run it with a restart policy |
+| A shard is `FatallyClosed` with code 4014 | A privileged intent in `INTENTS` is not enabled in the Developer Portal |
+| A shard is `FatallyClosed` with code 4004 or 4013 | Wrong token (4004) or invalid `INTENTS` (4013) |
+| `content` is empty in message events | `INTENTS` lacks `MESSAGE_CONTENT` (add 32768), which is privileged too |
+| Members are missing from the cache | `STATE_MEMBER` is off, `STATE_MEMBER_TTL` expired them, or `INTENTS` lacks Server Members |
+| Every restart starts new sessions | `SHARDS_TOTAL` is unset or changed, `RESUME=false`, or Redis lost its data |
+| A command has no effect | Look for a warning in the log and at `gateway_commands{result="invalid"}` |
+
+## Development
+
+```bash
+scripts/test.sh                 # everything, needs only Docker
+scripts/test.sh --test cache    # one test file
+```
+
+The script starts throwaway Redis and LavinMQ containers and runs the formatter,
+clippy, rustdoc and all tests. Plain `cargo test` skips the integration tests
+unless `TEST_REDIS_URL` and `TEST_AMQP_URL` are set (the broker outage tests also
+need `TEST_AMQP_HTTP`, the address of LavinMQ's management API).
+
+> **Warning:** the integration tests flush the Redis databases they use. Never
+> point `TEST_REDIS_URL` at a Redis you care about.
+
+| Path | What is there |
+| --- | --- |
+| `src/gateway/` | Shards, sessions, identify turns, member requests and the event workers |
+| `src/cache/` | The Redis state cache |
+| `src/amqp.rs`, `src/commands.rs` | Publishing events, and handling `gateway.send` |
+| `src/config.rs` | Every setting, with its default and checks |
+| `src/metrics.rs` | `/metrics` and `/healthcheck` |
+| `src/constants.rs` | Names of the exchanges, queues and Redis keys |
+| `tests/` | Integration tests. The snapshots in `tests/snapshots/` pin the message and cache formats |
+| `vendor/` | Patched copies of two twilight crates |
+
+**CI** (`.github/workflows/docker.yml`) runs the same checks on every push and pull
+request, and fails when line coverage of `src/` drops below 97%. Pushes to `main`
+and tags also build the Docker image and push it to
+`ghcr.io/<owner>/twilight-dispatch`. That job needs a self-hosted runner. Nothing
+is deployed automatically.
+
+**Upgrading twilight:** `twilight-model` and `twilight-gateway` are built from
+`vendor/`, through `[patch.crates-io]` in `Cargo.toml`. Apply the patches listed in
+[`vendor/twilight-model/PATCHES.md`](vendor/twilight-model/PATCHES.md) and
+[`vendor/twilight-gateway/PATCHES.md`](vendor/twilight-gateway/PATCHES.md) to the
+new version. `tests/repo_files.rs` checks that patches and lists still match.
+Dependabot proposes updates for most other crates and for the GitHub Actions.
+
+## License
+
+[ISC](LICENSE)
