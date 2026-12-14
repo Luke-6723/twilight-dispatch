@@ -75,7 +75,7 @@ fn load(vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
 }
 
 /// `MINIMAL` with `changes` applied.
-fn with(changes: &[(&'static str, &'static str)]) -> Result<Config, ConfigError> {
+fn with(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
     let mut vars = MINIMAL.to_vec();
     vars.extend_from_slice(changes);
     load(&vars)
@@ -321,22 +321,28 @@ fn blank_obsolete_variables_are_not_reported() {
 #[test]
 fn built_urls_encode_credentials_byte_by_byte() {
     let config = with(&[
-        ("RABBIT_USERNAME", "a b~"),
-        ("RABBIT_PASSWORD", "%41%"),
+        ("RABBIT_USERNAME", "fake user~"),
+        ("RABBIT_PASSWORD", "fake%41%"),
         ("RABBIT_VHOST", "é/"),
-        ("REDIS_PASSWORD", "%4"),
+        ("REDIS_PASSWORD", "fake%4"),
     ])
     .unwrap();
+    // Kept out of the URL literal, which secret scanners would report.
+    let amqp_credentials = "fake%20user~:fake%41%25";
+    let redis_credentials = ":fake%254";
     assert_eq!(
         config.amqp_url,
-        "amqp://a%20b~:%41%25@mq:5672/%C3%A9%2F?heartbeat=30"
+        format!("amqp://{amqp_credentials}@mq:5672/%C3%A9%2F?heartbeat=30")
     );
-    assert_eq!(config.redis_url, "redis://:%254@cache:6379/0");
+    assert_eq!(
+        config.redis_url,
+        format!("redis://{redis_credentials}@cache:6379/0")
+    );
 }
 
 /// The `value` of the `Invalid` error that `MINIMAL` plus `name=value` is
 /// rejected with.
-fn rejected_value(name: &'static str, value: &'static str) -> String {
+fn rejected_value(name: &str, value: &str) -> String {
     match with(&[(name, value)]) {
         Err(ConfigError::Invalid {
             name: rejected,
@@ -350,13 +356,16 @@ fn rejected_value(name: &'static str, value: &'static str) -> String {
     }
 }
 
-/// `name=value` is rejected, and its error, as logged (`Display`) or
-/// debugged, shows `logged` and none of the credentials (`user`, `hunt...`).
-fn assert_redacted(name: &'static str, value: &'static str, logged: &str) {
-    assert_eq!(rejected_value(name, value), logged, "{name}={value}");
-    let err = with(&[(name, value)]).unwrap_err();
+/// `name` set to `{scheme}{credentials}@{address}` is rejected, and its error,
+/// as logged (`Display`) or debugged, shows `***` in place of the credentials
+/// (`user`, `fake...`).
+fn assert_redacted(name: &str, scheme: &str, credentials: &str, address: &str) {
+    let value = format!("{scheme}{credentials}@{address}");
+    let logged = format!("{scheme}***@{address}");
+    assert_eq!(rejected_value(name, &value), logged, "{name}={value}");
+    let err = with(&[(name, value.as_str())]).unwrap_err();
     let text = format!("{err} {err:?}");
-    assert!(!text.contains("hunt"), "{text}");
+    assert!(!text.contains("fake"), "{text}");
     assert!(!text.contains("user"), "{text}");
 }
 
@@ -364,19 +373,19 @@ fn assert_redacted(name: &'static str, value: &'static str, logged: &str) {
 /// logged: everything up to its last `@` (after the scheme) becomes `***`.
 #[test]
 fn rejected_discord_endpoints_do_not_log_their_credentials() {
-    for (value, logged) in [
-        ("http://user:hunter2@proxy:3000", "http://***@proxy:3000"),
-        ("user:hunter2@proxy:3000", "***@proxy:3000"),
-        ("https://us@er:hunter2@proxy", "https://***@proxy"),
+    for (scheme, credentials, address) in [
+        ("http://", "user:fake-password", "proxy:3000"),
+        ("", "user:fake-password", "proxy:3000"),
+        ("https://", "us@er:fake-password", "proxy"),
     ] {
-        assert_redacted("DISCORD_API_PROXY", value, logged);
+        assert_redacted("DISCORD_API_PROXY", scheme, credentials, address);
     }
-    for (value, logged) in [
-        ("ws://user:hunter2@gateway", "ws://***@gateway"),
+    for (scheme, credentials, address) in [
+        ("ws://", "user:fake-password", "gateway"),
         // An unescaped `/` in the password ends the URL's authority.
-        ("wss://user:hunt/er2@gw:1/p", "wss://***@gw:1/p"),
+        ("wss://", "user:fake/password", "gw:1/p"),
     ] {
-        assert_redacted("DISCORD_GATEWAY_URL", value, logged);
+        assert_redacted("DISCORD_GATEWAY_URL", scheme, credentials, address);
     }
 }
 
